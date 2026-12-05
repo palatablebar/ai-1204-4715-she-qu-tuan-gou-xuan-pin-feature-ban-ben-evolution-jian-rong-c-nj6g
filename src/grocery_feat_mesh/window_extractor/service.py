@@ -12,6 +12,7 @@ from grocery_feat_mesh.window_extractor.contracts import (
 )
 from grocery_feat_mesh.window_extractor.pit_engine import (
     compute_half_open_bounds,
+    extract_light_window_features,
     extract_pit_window_features,
 )
 
@@ -47,6 +48,25 @@ class WindowExtractorService:
             sku_ids=sku_ids,
             order_events=events,
             spec=spec,
+            sku_attributes=sku_attributes,
+        )
+
+    def extract_captain_features_light(
+        self,
+        captain_id: str,
+        as_of: str,
+        sku_ids: Iterable[str],
+        light_window_days: int = 7,
+        sku_attributes: Mapping[str, Mapping[str, float]] | None = None,
+    ) -> ExtractionBatchResult:
+        """Truncated-window fast-path extraction; output must flow through long-cycle compensation."""
+        events = self.list_captain_orders(captain_id)
+        return extract_light_window_features(
+            captain_id=captain_id,
+            as_of=as_of,
+            sku_ids=sku_ids,
+            order_events=events,
+            light_window_days=light_window_days,
             sku_attributes=sku_attributes,
         )
 

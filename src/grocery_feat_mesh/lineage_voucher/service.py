@@ -38,6 +38,8 @@ class LineageVoucherService:
         resolved_td = envelope.bundle.transform_digest if envelope is not None else transform_digest
         resolved_cache = envelope.cache_status if envelope is not None else cache_status
         top_skus = tuple(decision.top_sku_ids())
+        serving_path = decision.resolved_serving_path()
+        precision_loss = round(decision.resolved_precision_loss(), 6)
         vid = voucher_id or f"VCH-{uuid.uuid4().hex[:12].upper()}"
         created_at = utc_now_iso()
         digest = compute_voucher_digest(
@@ -50,6 +52,8 @@ class LineageVoucherService:
             serving_mode=decision.serving_mode,
             fallback_reason=decision.reason if decision.degraded else "",
             top_skus=top_skus,
+            serving_path=serving_path,
+            precision_loss=precision_loss,
         )
         voucher = LineageVoucher(
             voucher_id=vid,
@@ -64,6 +68,8 @@ class LineageVoucherService:
             top_skus=top_skus,
             voucher_digest=digest,
             created_at=created_at,
+            serving_path=serving_path,
+            precision_loss=precision_loss,
         )
         self._vault.insert_lineage_voucher(voucher.to_dict())
         return voucher

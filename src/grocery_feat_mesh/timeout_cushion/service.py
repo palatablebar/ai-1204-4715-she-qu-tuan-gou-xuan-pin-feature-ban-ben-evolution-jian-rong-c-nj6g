@@ -7,17 +7,24 @@ from typing import Iterable
 from grocery_feat_mesh.core.mesh_vault import MeshVault, VaultConflictError
 from grocery_feat_mesh.repurchase_rank.contracts import RankingOutcome
 from grocery_feat_mesh.timeout_cushion.contracts import (
+    SERVING_MODE_ONLINE_FAST_PATH,
+    SERVING_MODE_ONLINE_RANKED,
+    SERVING_MODE_STATIC_FALLBACK,
+    SERVING_PATH_FAST_7D,
+    SERVING_PATH_FULL_WINDOW,
+    SERVING_PATH_STATIC_FALLBACK,
     CushionConflictError,
     CushionPolicy,
     CushionState,
     FallbackDecision,
     FeatureFetchTelemetry,
+    LadderPlan,
     StaticFallbackSku,
 )
 from grocery_feat_mesh.timeout_cushion.cushion_engine import (
     compute_next_switch_state,
+    decide_ladder_outcome,
     select_static_fallback_items,
-    should_trigger_fallback,
     validate_switch_mode,
 )
 
@@ -91,10 +98,15 @@ class TimeoutCushionService:
         telemetry: FeatureFetchTelemetry,
         online_outcome: RankingOutcome | None,
         top_k: int | None = None,
+        *,
+        ladder: LadderPlan | None = None,
+        fast_path_precision_loss: float = 0.0,
     ) -> FallbackDecision:
         state = self.get_cushion_state()
         limit = top_k if top_k is not None else self._policy.default_top_k
-        degrade, reason, counts_as_failure = should_trigger_fallback(state, telemetry, online_outcome)
+        degrade, reason, counts_as_failure, executed_path = decide_ladder_outcome(
+            state, telemetry, online_outcome, ladder
+        )
 
         next_mode, next_failures, next_reason = compute_next_switch_state(
             state=state,
@@ -118,9 +130,26 @@ class TimeoutCushionService:
                 state = self.get_cushion_state()
 
         if not degrade and online_outcome is not None:
+            if executed_path == SERVING_PATH_FAST_7D:
+                # Personalized fast path: fidelity is degraded but the current contract
+                # version still governs the output (TRAP-61).
+                return FallbackDecision(
+                    captain_id=captain_id,
+                    serving_mode=SERVING_MODE_ONLINE_FAST_PATH,
+                    status_code="DEGRADED_FAST_PATH",
+                    degraded=True,
+                    reason=reason,
+                    items=online_outcome.items[:limit],
+                    switch_mode=state.mode,
+                    switch_lock_version=state.lock_version,
+                    fetch_latency_ms=telemetry.fetch_latency_ms,
+                    missing_feature_ratio=telemetry.missing_feature_ratio,
+                    serving_path=SERVING_PATH_FAST_7D,
+                    precision_loss=round(float(fast_path_precision_loss), 6),
+                )
             return FallbackDecision(
                 captain_id=captain_id,
-                serving_mode="online_ranked",
+                serving_mode=SERVING_MODE_ONLINE_RANKED,
                 status_code="OK",
                 degraded=False,
                 reason=reason,
@@ -129,6 +158,8 @@ class TimeoutCushionService:
                 switch_lock_version=state.lock_version,
                 fetch_latency_ms=telemetry.fetch_latency_ms,
                 missing_feature_ratio=telemetry.missing_feature_ratio,
+                serving_path=SERVING_PATH_FULL_WINDOW,
+                precision_loss=0.0,
             )
 
         raw_pool = self._vault.fetch_static_fallback_items(region=telemetry.region)
@@ -142,7 +173,7 @@ class TimeoutCushionService:
         status_code = "DEGRADED_STATIC_FALLBACK" if fallback_items else "DEGRADED_EMPTY_FALLBACK"
         return FallbackDecision(
             captain_id=captain_id,
-            serving_mode="static_fallback",
+            serving_mode=SERVING_MODE_STATIC_FALLBACK,
             status_code=status_code,
             degraded=True,
             reason=reason,
@@ -151,4 +182,6 @@ class TimeoutCushionService:
             switch_lock_version=state.lock_version,
             fetch_latency_ms=telemetry.fetch_latency_ms,
             missing_feature_ratio=telemetry.missing_feature_ratio,
+            serving_path=SERVING_PATH_STATIC_FALLBACK,
+            precision_loss=1.0,
         )

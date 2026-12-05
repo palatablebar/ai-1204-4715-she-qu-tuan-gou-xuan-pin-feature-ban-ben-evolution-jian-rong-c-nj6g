@@ -56,6 +56,24 @@ class WelfordStats:
 
 
 @dataclass(frozen=True)
+class CompensationReport:
+    """Audit trail for fast-path long-cycle feature estimation (TRAP-61)."""
+
+    light_window_days: int
+    measured_fields: tuple[str, ...]
+    compensated_fields: tuple[str, ...]
+    factors: dict[str, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "light_window_days": self.light_window_days,
+            "measured_fields": list(self.measured_fields),
+            "compensated_fields": list(self.compensated_fields),
+            "factors": dict(sorted(self.factors.items())),
+        }
+
+
+@dataclass(frozen=True)
 class MigratedFeatureRow:
     captain_id: str
     sku_id: str

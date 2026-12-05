@@ -20,6 +20,8 @@ class LineageVoucher:
     top_skus: tuple[str, ...]
     voucher_digest: str
     created_at: str
+    serving_path: str = "full_window"
+    precision_loss: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -35,6 +37,8 @@ class LineageVoucher:
             "top_skus": list(self.top_skus),
             "voucher_digest": self.voucher_digest,
             "created_at": self.created_at,
+            "serving_path": self.serving_path,
+            "precision_loss": self.precision_loss,
         }
 
     @classmethod
@@ -52,6 +56,8 @@ class LineageVoucher:
             top_skus=tuple(str(x) for x in rec.get("top_skus", ())),
             voucher_digest=str(rec["voucher_digest"]),
             created_at=str(rec.get("created_at", "")),
+            serving_path=str(rec.get("serving_path", "full_window") or "full_window"),
+            precision_loss=float(rec.get("precision_loss", 0.0) or 0.0),
         )
 
 
@@ -77,6 +83,7 @@ class ReconciliationReport:
     consistent: bool
     degraded_voucher_count: int
     version_distribution: dict[str, int] = field(default_factory=dict)
+    fast_path_voucher_count: int = 0
     anomalies: tuple[ReconciliationAnomaly, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,5 +97,6 @@ class ReconciliationReport:
             "consistent": self.consistent,
             "degraded_voucher_count": self.degraded_voucher_count,
             "version_distribution": dict(self.version_distribution),
+            "fast_path_voucher_count": self.fast_path_voucher_count,
             "anomalies": [a.to_dict() for a in self.anomalies],
         }

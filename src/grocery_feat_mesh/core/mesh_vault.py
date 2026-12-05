@@ -109,9 +109,17 @@ CREATE TABLE IF NOT EXISTS lineage_vouchers (
     fallback_reason TEXT NOT NULL DEFAULT '',
     top_skus_json TEXT NOT NULL,
     voucher_digest TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    serving_path TEXT NOT NULL DEFAULT 'full_window',
+    precision_loss REAL NOT NULL DEFAULT 0.0
 );
 """
+
+# Columns added after the initial schema; applied via guarded ALTER for pre-existing DBs.
+_LINEAGE_VOUCHER_LATE_COLUMNS = (
+    ("serving_path", "serving_path TEXT NOT NULL DEFAULT 'full_window'"),
+    ("precision_loss", "precision_loss REAL NOT NULL DEFAULT 0.0"),
+)
 
 
 class MeshVault:
@@ -134,6 +142,13 @@ class MeshVault:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_DDL)
+            for column, ddl in _LINEAGE_VOUCHER_LATE_COLUMNS:
+                existing = {
+                    str(row["name"])
+                    for row in self._conn.execute("PRAGMA table_info(lineage_vouchers)")
+                }
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE lineage_vouchers ADD COLUMN {ddl}")
 
     @property
     def db_path(self) -> str:
@@ -598,8 +613,8 @@ class MeshVault:
                     voucher_id, captain_id, contract_id, schema_version,
                     schema_fingerprint, transform_digest, cache_status,
                     serving_mode, fallback_reason, top_skus_json,
-                    voucher_digest, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    voucher_digest, created_at, serving_path, precision_loss
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     voucher["voucher_id"],
@@ -614,6 +629,8 @@ class MeshVault:
                     json.dumps(voucher["top_skus"], ensure_ascii=False),
                     voucher["voucher_digest"],
                     voucher.get("created_at") or utc_now_iso(),
+                    voucher.get("serving_path", "full_window"),
+                    float(voucher.get("precision_loss", 0.0)),
                 ),
             )
 
@@ -641,6 +658,8 @@ class MeshVault:
                     "top_skus": json.loads(r["top_skus_json"]),
                     "voucher_digest": r["voucher_digest"],
                     "created_at": r["created_at"],
+                    "serving_path": r["serving_path"],
+                    "precision_loss": float(r["precision_loss"]),
                 }
                 for r in rows
             ]

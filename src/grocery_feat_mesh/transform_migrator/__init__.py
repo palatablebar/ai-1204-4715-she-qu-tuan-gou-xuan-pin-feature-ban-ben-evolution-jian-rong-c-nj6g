@@ -1,6 +1,11 @@
 """Cross-version feature schema mapping, missing-field backfill, and Welford robust scaling."""
 
+from grocery_feat_mesh.transform_migrator.compensation_engine import (
+    LONG_CYCLE_COMPENSATED_FIELDS,
+    compensate_long_cycle_features,
+)
 from grocery_feat_mesh.transform_migrator.contracts import (
+    CompensationReport,
     MigratedFeatureRow,
     MigrationBundle,
     TransformConfig,
@@ -9,9 +14,12 @@ from grocery_feat_mesh.transform_migrator.contracts import (
 from grocery_feat_mesh.transform_migrator.service import TransformMigratorService
 
 __all__ = [
+    "CompensationReport",
+    "LONG_CYCLE_COMPENSATED_FIELDS",
     "MigratedFeatureRow",
     "MigrationBundle",
     "TransformConfig",
     "TransformMigratorService",
     "WelfordStats",
+    "compensate_long_cycle_features",
 ]

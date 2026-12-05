@@ -13,7 +13,13 @@ from grocery_feat_mesh.lineage_voucher.contracts import (
     ReconciliationAnomaly,
     ReconciliationReport,
 )
-from grocery_feat_mesh.timeout_cushion.contracts import CushionState
+from grocery_feat_mesh.timeout_cushion.contracts import (
+    SERVING_PATH_FAST_7D,
+    SERVING_PATH_FULL_WINDOW,
+    SERVING_PATH_STATIC_FALLBACK,
+    VALID_SERVING_PATHS,
+    CushionState,
+)
 
 
 def compute_voucher_digest(
@@ -26,6 +32,8 @@ def compute_voucher_digest(
     serving_mode: str,
     fallback_reason: str,
     top_skus: Iterable[str],
+    serving_path: str = SERVING_PATH_FULL_WINDOW,
+    precision_loss: float = 0.0,
 ) -> str:
     payload = {
         "captain_id": captain_id,
@@ -37,6 +45,8 @@ def compute_voucher_digest(
         "serving_mode": serving_mode,
         "fallback_reason": fallback_reason,
         "top_skus": list(top_skus),
+        "serving_path": serving_path,
+        "precision_loss": round(float(precision_loss), 6),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]
@@ -53,6 +63,8 @@ def verify_voucher_integrity(voucher: LineageVoucher) -> bool:
         serving_mode=voucher.serving_mode,
         fallback_reason=voucher.fallback_reason,
         top_skus=voucher.top_skus,
+        serving_path=voucher.serving_path,
+        precision_loss=voucher.precision_loss,
     )
     return expected == voucher.voucher_digest
 
@@ -78,6 +90,7 @@ def reconcile_mesh_state(
     anomalies: list[ReconciliationAnomaly] = []
     version_counts: Counter[str] = Counter()
     degraded_count = 0
+    fast_path_count = 0
 
     for v in voucher_list:
         version_counts[v.schema_version] += 1
@@ -92,6 +105,33 @@ def reconcile_mesh_state(
                         detail="Degraded voucher missing fallback_reason",
                     )
                 )
+        if v.serving_path == SERVING_PATH_FAST_7D:
+            fast_path_count += 1
+        if v.serving_path not in VALID_SERVING_PATHS:
+            anomalies.append(
+                ReconciliationAnomaly(
+                    code="UNKNOWN_SERVING_PATH",
+                    severity="high",
+                    subject_id=v.voucher_id,
+                    detail=f"Voucher references unknown serving_path '{v.serving_path}'",
+                )
+            )
+        elif (
+            (v.serving_path == SERVING_PATH_FULL_WINDOW and v.precision_loss != 0.0)
+            or (v.serving_path == SERVING_PATH_FAST_7D and not 0.0 < v.precision_loss < 1.0)
+            or (v.serving_path == SERVING_PATH_STATIC_FALLBACK and v.precision_loss != 1.0)
+        ):
+            anomalies.append(
+                ReconciliationAnomaly(
+                    code="PRECISION_LOSS_MISMATCH",
+                    severity="medium",
+                    subject_id=v.voucher_id,
+                    detail=(
+                        f"precision_loss {v.precision_loss} inconsistent with "
+                        f"serving_path '{v.serving_path}'"
+                    ),
+                )
+            )
         if not verify_voucher_integrity(v):
             anomalies.append(
                 ReconciliationAnomaly(
@@ -150,5 +190,6 @@ def reconcile_mesh_state(
         consistent=not anomalies,
         degraded_voucher_count=degraded_count,
         version_distribution=dict(sorted(version_counts.items())),
+        fast_path_voucher_count=fast_path_count,
         anomalies=tuple(anomalies),
     )

@@ -23,12 +23,24 @@ from grocery_feat_mesh.repurchase_rank.service import RepurchaseRankService
 from grocery_feat_mesh.staleness_guard.contracts import CachePolicy
 from grocery_feat_mesh.staleness_guard.service import StalenessGuardService
 from grocery_feat_mesh.timeout_cushion.contracts import (
+    SERVING_PATH_FAST_7D,
+    SERVING_PATH_FULL_WINDOW,
+    SERVING_PATH_STATIC_FALLBACK,
     CushionConflictError,
     CushionPolicy,
+    FastPathPolicy,
     FeatureFetchTelemetry,
+    LadderPlan,
     StaticFallbackSku,
 )
+from grocery_feat_mesh.timeout_cushion.cushion_engine import (
+    compute_fast_path_precision_loss,
+    plan_serving_ladder,
+)
 from grocery_feat_mesh.timeout_cushion.service import TimeoutCushionService
+from grocery_feat_mesh.transform_migrator.compensation_engine import (
+    compensate_long_cycle_features,
+)
 from grocery_feat_mesh.transform_migrator.contracts import TransformConfig
 from grocery_feat_mesh.transform_migrator.service import TransformMigratorService
 from grocery_feat_mesh.window_extractor.contracts import OrderEvent
@@ -86,6 +98,20 @@ class FeatureMeshRuntime:
                 default_top_k=int(cushion_cfg.get("default_top_k", 5)),
             ),
         )
+        fp_cfg = self.policy.get("fast_path_policy", {})
+        self.fast_path_policy = FastPathPolicy(
+            light_window_days=int(fp_cfg.get("light_window_days", 7)),
+            full_window_days=int(fp_cfg.get("full_window_days", 30)),
+            repurchase_decay_14d=float(fp_cfg.get("repurchase_decay_14d", 0.92)),
+            repurchase_decay_30d=float(fp_cfg.get("repurchase_decay_30d", 0.84)),
+            redemption_carryover=float(fp_cfg.get("redemption_carryover", 0.98)),
+            gmv_scale_30d=float(fp_cfg.get("gmv_scale_30d", 3.6)),
+            migrate_base_ms=float(fp_cfg.get("migrate_base_ms", 6.0)),
+            migrate_ms_per_sku=float(fp_cfg.get("migrate_ms_per_sku", 0.8)),
+            score_base_ms=float(fp_cfg.get("score_base_ms", 4.0)),
+            score_ms_per_sku=float(fp_cfg.get("score_ms_per_sku", 0.6)),
+        )
+        self.fast_path_policy.validate()
         self.vouchers = LineageVoucherService(self.vault)
         self.candidate_catalog: dict[str, CandidateSkuMeta] = {}
         self.default_as_of: str = "2026-03-20T00:00:00Z"
@@ -164,6 +190,8 @@ class FeatureMeshRuntime:
         top_k: int = 4,
         transform_config: TransformConfig | None = None,
         now_epoch: float | None = None,
+        budget_ms_override: float | None = None,
+        estimated_fetch_latency_ms: float | None = None,
     ) -> dict[str, Any]:
         ts = as_of or self.default_as_of
         contract = self.catalog.resolve_active_contract(contract_id, ts)
@@ -187,6 +215,85 @@ class FeatureMeshRuntime:
             ]
         )
 
+        # Effective response-time budget for this request (persisted cushion budget by default).
+        budget_ms = (
+            float(budget_ms_override)
+            if budget_ms_override is not None
+            else float(self.cushion.get_cushion_state().timeout_budget_ms)
+        )
+        est_fetch_ms = (
+            float(estimated_fetch_latency_ms)
+            if estimated_fetch_latency_ms is not None
+            else float(fetch_latency_ms)
+        )
+        fp = self.fast_path_policy
+        migrate_est_ms = fp.estimate_migrate_ms(len(sku_list))
+        score_est_ms = fp.estimate_score_ms(len(sku_list))
+
+        # Cheap cache probe: a fresh snapshot serves full fidelity without the 30-day scan.
+        freshness = self.staleness.inspect_snapshot_freshness(
+            captain_id=captain_id,
+            contract=contract,
+            transform_digest=t_digest,
+            as_of=ts,
+            now_epoch=now_epoch,
+        )
+        cache_hit = bool(freshness.is_fresh)
+
+        extract_full_est_ms = 0.0 if cache_hit else est_fetch_ms
+        extract_fast_est_ms = est_fetch_ms * fp.window_cost_ratio
+        estimated_full_ms = extract_full_est_ms + migrate_est_ms + score_est_ms
+        estimated_fast_ms = extract_fast_est_ms + migrate_est_ms + score_est_ms
+
+        # Entry-level ladder decision: full window -> 7d fast path -> static fallback.
+        plan = plan_serving_ladder(
+            budget_ms=budget_ms,
+            estimated_full_ms=estimated_full_ms,
+            estimated_fast_ms=estimated_fast_ms,
+            cache_hit=cache_hit,
+        )
+
+        phase_checkpoints: list[dict[str, Any]] = []
+        elapsed_ms = 0.0
+
+        def _checkpoint(phase: str, phase_cost_ms: float, remaining_work_est_ms: float) -> bool:
+            """Record a phase boundary; True iff the remaining work still fits the budget."""
+            nonlocal elapsed_ms
+            elapsed_ms += phase_cost_ms
+            remaining = budget_ms - elapsed_ms
+            fits = remaining >= remaining_work_est_ms
+            phase_checkpoints.append(
+                {
+                    "phase": phase,
+                    "phase_cost_ms": round(phase_cost_ms, 3),
+                    "elapsed_ms": round(elapsed_ms, 3),
+                    "remaining_budget_ms": round(remaining, 3),
+                    "remaining_work_est_ms": round(remaining_work_est_ms, 3),
+                    "fits": fits,
+                }
+            )
+            return fits
+
+        def _escalate_to_static(phase: str) -> LadderPlan:
+            return LadderPlan(
+                serving_path=SERVING_PATH_STATIC_FALLBACK,
+                reason=(
+                    f"overrun_at_{phase}:elapsed_{elapsed_ms:.1f}ms+remaining_work>"
+                    f"budget_{budget_ms:.1f}ms"
+                ),
+                budget_ms=budget_ms,
+                estimated_full_ms=estimated_full_ms,
+                estimated_fast_ms=estimated_fast_ms,
+                cache_hit=cache_hit,
+            )
+
+        envelope = None
+        fast_bundle = None
+        online_outcome = None
+        compensation_report = None
+        precision_loss = 0.0
+        executed_fetch_cost_ms = 0.0
+
         def _recompute():
             extracted = self.extractor.extract_captain_features(
                 captain_id=captain_id,
@@ -201,28 +308,103 @@ class FeatureMeshRuntime:
                 config=cfg,
             )
 
-        envelope = self.staleness.get_or_recompute_matrix(
-            captain_id=captain_id,
-            contract=contract,
-            transform_digest=t_digest,
-            as_of=ts,
-            recompute_fn=_recompute,
-            now_epoch=now_epoch,
-        )
-        online_outcome = self.ranker.score_envelope(
-            envelope=envelope,
-            candidate_metas=self.candidate_catalog,
-            top_k=top_k,
-        )
+        if plan.serving_path == SERVING_PATH_FULL_WINDOW:
+            if cache_hit:
+                _checkpoint("cache_lookup", 0.0, score_est_ms)
+                envelope = self.staleness.get_or_recompute_matrix(
+                    captain_id=captain_id,
+                    contract=contract,
+                    transform_digest=t_digest,
+                    as_of=ts,
+                    recompute_fn=_recompute,
+                    now_epoch=now_epoch,
+                )
+            else:
+                executed_fetch_cost_ms = float(fetch_latency_ms)
+                if _checkpoint("extract_full_30d", executed_fetch_cost_ms, migrate_est_ms + score_est_ms):
+                    envelope = self.staleness.get_or_recompute_matrix(
+                        captain_id=captain_id,
+                        contract=contract,
+                        transform_digest=t_digest,
+                        as_of=ts,
+                        recompute_fn=_recompute,
+                        now_epoch=now_epoch,
+                    )
+                    if not _checkpoint("migrate", migrate_est_ms, score_est_ms):
+                        envelope = None
+                        plan = _escalate_to_static("migrate")
+                else:
+                    plan = _escalate_to_static("extract_full_30d")
+
+            if envelope is not None and plan.serving_path == SERVING_PATH_FULL_WINDOW:
+                online_outcome = self.ranker.score_envelope(
+                    envelope=envelope,
+                    candidate_metas=self.candidate_catalog,
+                    top_k=top_k,
+                )
+                _checkpoint("score", score_est_ms, 0.0)
+
+        elif plan.serving_path == SERVING_PATH_FAST_7D:
+            executed_fetch_cost_ms = float(fetch_latency_ms) * fp.window_cost_ratio
+            if _checkpoint("extract_fast_7d", executed_fetch_cost_ms, migrate_est_ms + score_est_ms):
+                light = self.extractor.extract_captain_features_light(
+                    captain_id=captain_id,
+                    as_of=ts,
+                    sku_ids=sku_list,
+                    light_window_days=fp.light_window_days,
+                    sku_attributes=self._sku_attributes(sku_list),
+                )
+                compensated_rows: list[tuple[str, dict[str, float]]] = []
+                last_report = None
+                for row in light.rows:
+                    completed, report = compensate_long_cycle_features(
+                        row.to_raw_feature_map(),
+                        light_window_days=fp.light_window_days,
+                        repurchase_decay_14d=fp.repurchase_decay_14d,
+                        repurchase_decay_30d=fp.repurchase_decay_30d,
+                        redemption_carryover=fp.redemption_carryover,
+                        gmv_scale_30d=fp.gmv_scale_30d,
+                    )
+                    compensated_rows.append((row.sku_id, completed))
+                    last_report = report
+                compensation_report = last_report
+                fast_bundle = self.migrator.migrate_raw_mappings(
+                    captain_id=captain_id,
+                    sku_raw_rows=compensated_rows,
+                    contract=contract,
+                    config=cfg,
+                )
+                if _checkpoint("migrate", migrate_est_ms, score_est_ms):
+                    online_outcome = self.ranker.score_single(
+                        bundle=fast_bundle,
+                        candidate_metas=self.candidate_catalog,
+                        top_k=top_k,
+                    )
+                    _checkpoint("score", score_est_ms, 0.0)
+                    if compensation_report is not None:
+                        precision_loss = compute_fast_path_precision_loss(
+                            compensation_report.compensated_fields,
+                            self.ranker.version_weights.get(contract.schema_version, {}),
+                        )
+                else:
+                    plan = _escalate_to_static("migrate")
+            else:
+                plan = _escalate_to_static("extract_fast_7d")
+
+        # Static fallback (planned at entry or escalated mid-flight) runs no feature work.
+        active_bundle = envelope.bundle if envelope is not None else fast_bundle
         observed_missing = (
             float(missing_feature_ratio_override)
             if missing_feature_ratio_override is not None
-            else envelope.bundle.missing_field_ratio
+            else (active_bundle.missing_field_ratio if active_bundle is not None else 0.0)
+        )
+        effective_timed_out = bool(timed_out) or (
+            plan.serving_path != SERVING_PATH_STATIC_FALLBACK and elapsed_ms > budget_ms
         )
         telemetry = FeatureFetchTelemetry(
-            fetch_latency_ms=float(fetch_latency_ms),
+            fetch_latency_ms=executed_fetch_cost_ms,
             missing_feature_ratio=observed_missing,
-            timed_out=bool(timed_out),
+            timed_out=effective_timed_out,
             region=region,
             tier=tier,
         )
@@ -231,12 +413,22 @@ class FeatureMeshRuntime:
             telemetry=telemetry,
             online_outcome=online_outcome,
             top_k=top_k,
+            ladder=plan,
+            fast_path_precision_loss=precision_loss,
         )
         voucher = self.vouchers.issue_voucher(
             contract=contract,
             decision=decision,
             envelope=envelope,
+            transform_digest=t_digest,
+            cache_status=(
+                "BYPASSED_FAST_PATH"
+                if decision.resolved_serving_path() == SERVING_PATH_FAST_7D
+                else "BYPASSED_ON_DEGRADE"
+            ),
         )
+        acceptance = self._accept_voucher(voucher, decision, contract)
+
         return {
             "contract": {
                 "contract_id": contract.contract_id,
@@ -245,16 +437,58 @@ class FeatureMeshRuntime:
                 "lock_version": contract.lock_version,
             },
             "cache": {
-                "cache_key": envelope.cache_key,
-                "cache_status": envelope.cache_status,
-                "recomputed": envelope.recomputed,
-                "stale_reason": envelope.stale_reason,
-                "transform_digest": envelope.bundle.transform_digest,
+                "cache_key": envelope.cache_key if envelope is not None else "",
+                "cache_status": envelope.cache_status if envelope is not None else voucher.cache_status,
+                "recomputed": envelope.recomputed if envelope is not None else False,
+                "stale_reason": envelope.stale_reason if envelope is not None else "",
+                "transform_digest": (
+                    envelope.bundle.transform_digest if envelope is not None else t_digest
+                ),
             },
-            "online_ranking": online_outcome.to_dict(),
+            "budget": {
+                "budget_ms": round(budget_ms, 3),
+                "estimated_full_ms": round(estimated_full_ms, 3),
+                "estimated_fast_ms": round(estimated_fast_ms, 3),
+                "elapsed_ms": round(elapsed_ms, 3),
+                "ladder": plan.to_dict(),
+                "phase_checkpoints": phase_checkpoints,
+            },
+            "compensation": (
+                compensation_report.to_dict() if compensation_report is not None else None
+            ),
+            "online_ranking": (
+                online_outcome.to_dict()
+                if online_outcome is not None
+                else {
+                    "captain_id": captain_id,
+                    "schema_version": contract.schema_version,
+                    "status_code": "SKIPPED_BUDGET_EXHAUSTED",
+                    "items": [],
+                    "candidate_count": 0,
+                    "top_k": top_k,
+                }
+            ),
             "decision": decision.to_dict(),
             "voucher": voucher.to_dict(),
+            "voucher_acceptance": acceptance,
         }
+
+    def _accept_voucher(self, voucher, decision, contract) -> dict[str, Any]:
+        """Recommendation-entry acceptance of the lineage voucher (path/version/precision loss)."""
+        path = voucher.serving_path
+        loss = voucher.precision_loss
+        checks = {
+            "digest_integrity": self.vouchers.verify_voucher(voucher),
+            "serving_path_matches_decision": path == decision.resolved_serving_path(),
+            "schema_version_matches_contract": voucher.schema_version == contract.schema_version,
+            "precision_loss_in_range": 0.0 <= loss <= 1.0,
+            "precision_loss_matches_path": (
+                (path == SERVING_PATH_FULL_WINDOW and loss == 0.0)
+                or (path == SERVING_PATH_FAST_7D and 0.0 < loss < 1.0)
+                or (path == SERVING_PATH_STATIC_FALLBACK and loss == 1.0)
+            ),
+        }
+        return {"accepted": all(checks.values()), "checks": checks}
 
     def migrate_to_v2_sample(self, expected_lock_version: int | None = None) -> dict[str, Any]:
         pack = load_json_file(self.sample_dir / "contract_v2_migration_pack.json")
@@ -353,6 +587,18 @@ class FeatureMeshRuntime:
             top_k=missing_req["top_k"],
         )
 
+        exhausted_req = dirty.get("budget_exhausted_request")
+        exhausted_res = None
+        if exhausted_req is not None:
+            exhausted_res = self.recommend_captain(
+                captain_id=exhausted_req["captain_id"],
+                as_of=dirty["as_of"],
+                region=exhausted_req["region"],
+                tier=exhausted_req["tier"],
+                fetch_latency_ms=exhausted_req["fetch_latency_ms"],
+                top_k=exhausted_req["top_k"],
+            )
+
         empty_req = dirty["empty_candidate_request"]
         empty_res = self.recommend_captain(
             captain_id=empty_req["captain_id"],
@@ -383,6 +629,7 @@ class FeatureMeshRuntime:
             },
             "timeout_fallback": timeout_res,
             "high_missing_fallback": missing_res,
+            "budget_exhausted_fallback": exhausted_res,
             "empty_candidate_degraded": empty_res,
             "offline_eval_with_zero_positives": eval_report.to_dict(),
             "audit": audit,
@@ -412,6 +659,8 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--region", default="east_china")
     rec.add_argument("--tier", default="gold")
     rec.add_argument("--latency-ms", type=float, default=42.0)
+    rec.add_argument("--estimated-latency-ms", type=float, default=None)
+    rec.add_argument("--budget-ms", type=float, default=None)
     rec.add_argument("--missing-ratio", type=float, default=None)
     rec.add_argument("--top-k", type=int, default=4)
 
@@ -445,6 +694,8 @@ def main(argv: list[str] | None = None) -> int:
                 fetch_latency_ms=args.latency_ms,
                 missing_feature_ratio_override=args.missing_ratio,
                 top_k=args.top_k,
+                budget_ms_override=args.budget_ms,
+                estimated_fetch_latency_ms=args.estimated_latency_ms,
             )
         elif args.command == "set-cushion":
             runtime.bootstrap_baseline()

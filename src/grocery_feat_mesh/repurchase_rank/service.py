@@ -31,6 +31,10 @@ class RepurchaseRankService:
             for ver, weights in (version_weights or DEFAULT_VERSION_WEIGHTS).items()
         }
 
+    @property
+    def version_weights(self) -> dict[str, dict[str, float]]:
+        return {ver: dict(weights) for ver, weights in self._version_weights.items()}
+
     def score_single(
         self,
         bundle: MigrationBundle,

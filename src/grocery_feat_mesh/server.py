@@ -113,6 +113,8 @@ def dispatch_request(
                 missing_feature_ratio_override=payload.get("missing_feature_ratio"),
                 timed_out=bool(payload.get("timed_out", False)),
                 top_k=int(payload.get("top_k", 4)),
+                budget_ms_override=payload.get("budget_ms"),
+                estimated_fetch_latency_ms=payload.get("estimated_fetch_latency_ms"),
             )
             return HTTPStatus.OK, result
 
@@ -133,6 +135,8 @@ def dispatch_request(
                     missing_feature_ratio_override=item.get("missing_feature_ratio"),
                     timed_out=bool(item.get("timed_out", False)),
                     top_k=int(item.get("top_k", 4)),
+                    budget_ms_override=item.get("budget_ms"),
+                    estimated_fetch_latency_ms=item.get("estimated_fetch_latency_ms"),
                 )
                 for item in requests_list
             ]

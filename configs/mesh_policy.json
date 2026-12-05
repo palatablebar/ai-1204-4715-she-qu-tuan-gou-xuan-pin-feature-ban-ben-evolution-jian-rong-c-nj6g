@@ -43,5 +43,17 @@
     "max_missing_ratio": 0.35,
     "consecutive_failures_to_open": 2,
     "default_top_k": 5
+  },
+  "fast_path_policy": {
+    "light_window_days": 7,
+    "full_window_days": 30,
+    "repurchase_decay_14d": 0.92,
+    "repurchase_decay_30d": 0.84,
+    "redemption_carryover": 0.98,
+    "gmv_scale_30d": 3.6,
+    "migrate_base_ms": 6.0,
+    "migrate_ms_per_sku": 0.8,
+    "score_base_ms": 4.0,
+    "score_ms_per_sku": 0.6
   }
 }

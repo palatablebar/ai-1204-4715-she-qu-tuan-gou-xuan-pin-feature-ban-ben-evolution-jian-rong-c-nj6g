@@ -148,3 +148,94 @@ def extract_pit_window_features(
         excluded_future_count=excluded_future,
         excluded_out_of_range_count=excluded_old,
     )
+
+
+def extract_light_window_features(
+    captain_id: str,
+    as_of: str,
+    sku_ids: Iterable[str],
+    order_events: Iterable[OrderEvent],
+    light_window_days: int = 7,
+    sku_attributes: Mapping[str, Mapping[str, float]] | None = None,
+) -> ExtractionBatchResult:
+    """Budget fast-path extraction: scan only the truncated ``[as_of - light_window_days, as_of)`` window.
+
+    Long-cycle fields (14d/30d repurchase, 14d redemption, 30d GMV) are left at 0.0 as
+    *unmeasured* sentinels; the 7d-measured redemption/GMV are exposed via
+    ``extra_attributes['redemption_rate_7d']`` / ``extra_attributes['gmv_sum_7d']`` so that
+    ``transform_migrator.compensate_long_cycle_features`` can rebuild honest long-cycle
+    estimates instead of silently re-labelling the short window (TRAP-61).
+    """
+    if light_window_days <= 0:
+        raise ValueError(f"light_window_days must be positive, got {light_window_days}")
+
+    as_of_dt = parse_iso_utc(as_of)
+    light_bound = as_of_dt - timedelta(days=light_window_days)
+
+    sku_list = list(dict.fromkeys(str(s) for s in sku_ids))
+    sku_set = set(sku_list)
+
+    events_by_sku: dict[str, list[OrderEvent]] = defaultdict(list)
+    total_scanned = 0
+    excluded_future = 0
+    excluded_old = 0
+
+    for ev in order_events:
+        if ev.captain_id != captain_id:
+            continue
+        total_scanned += 1
+        ev_dt = parse_iso_utc(ev.event_ts)
+        if ev_dt >= as_of_dt:
+            excluded_future += 1
+            continue
+        if ev_dt < light_bound:
+            # Truncated long window: older orders are skipped by the fast path entirely.
+            excluded_old += 1
+            continue
+        if sku_set and ev.sku_id not in sku_set:
+            continue
+        events_by_sku[ev.sku_id].append(ev)
+
+    if not sku_list:
+        sku_list = sorted(events_by_sku.keys())
+
+    rows: list[CaptainSkuWindowStats] = []
+    attrs_lookup = sku_attributes or {}
+
+    for sku_id in sku_list:
+        ev_light = events_by_sku.get(sku_id, [])
+        extra = {
+            str(k): float(v)
+            for k, v in attrs_lookup.get(sku_id, {}).items()
+            if isinstance(v, (int, float))
+        }
+        extra["redemption_rate_7d"] = compute_redemption_rate(ev_light, default_rate=0.0)
+        extra["gmv_sum_7d"] = round(float(sum(ev.gmv_fen for ev in ev_light)), 4)
+
+        rows.append(
+            CaptainSkuWindowStats(
+                captain_id=captain_id,
+                sku_id=sku_id,
+                as_of=as_of,
+                repurchase_rate_7d=compute_repurchase_rate(ev_light),
+                repurchase_rate_14d=0.0,
+                repurchase_rate_30d=0.0,
+                redemption_rate_14d=0.0,
+                gmv_sum_30d=0.0,
+                order_count_7d=len(ev_light),
+                order_count_14d=0,
+                order_count_30d=0,
+                unique_buyers_30d=0,
+                excluded_future_orders=excluded_future,
+                extra_attributes=extra,
+            )
+        )
+
+    return ExtractionBatchResult(
+        captain_id=captain_id,
+        as_of=as_of,
+        rows=tuple(rows),
+        total_events_scanned=total_scanned,
+        excluded_future_count=excluded_future,
+        excluded_out_of_range_count=excluded_old,
+    )
